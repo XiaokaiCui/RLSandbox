@@ -16,4 +16,5 @@ uv.lock
 # Ignore everything in examples/ except the notebook
 examples/*
 !examples/comprehensive_pipeline.ipynb
+temp.py
 
