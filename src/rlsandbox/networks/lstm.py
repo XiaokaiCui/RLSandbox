@@ -4,7 +4,7 @@ from torch import nn
 
 class LSTMModel(nn.Module):
     def __init__(self, input_size, hidden_size=64, num_layers=2, dropout=0.15, output_size=1, pre_output=32,
-                 add_layer_norm=True, add_latest_features=True, add_cell_state=False, **kwargs):
+                 add_layer_norm=True, add_latest_features=True, add_cell_state=True, **kwargs):
         super().__init__()
         if num_layers < 1:
             raise ValueError('num_layers must be at least 1')
@@ -29,6 +29,8 @@ class LSTMModel(nn.Module):
         )
 
     def forward(self, x):
+        if x.dim() != 3:
+            raise ValueError(f"LSTMModel expects (batch, sequence, features) input, got {tuple(x.shape)}. ")
         output, (h_n, c_n) = self.lstm(x) # output: (batches, sequences, features), hidden state: (num_layers, batches, features) and cell state: : (num_layers, batches, features)
         if self.add_cell_state:
             output = torch.cat([

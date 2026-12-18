@@ -67,7 +67,13 @@ def resolve_runtime_object(
                 print(f'Changing the attribute {k} from {getattr(obj, k)} to {v} of the module {name}')
             setattr(obj, k, v)
         return obj
-    raise ValueError(f'Cannot find a valid object of the name {name}')
+    if enum_class is None:
+        raise ValueError(f'Cannot find a valid object of the name {name}')
+    raise ValueError(
+            f'Cannot find a valid object of the name {name}. Valid {enum_class.__name__} values: '
+            f'{sorted(str(member.value) for member in enum_class)}, '
+            'or a nn.Module/function/partial defined in the running script.'
+        )
 
 def infer_input_size(train_loader: DataLoader) -> int:
     dataset = train_loader.dataset
@@ -83,16 +89,37 @@ def infer_input_size(train_loader: DataLoader) -> int:
         "Define dataset.input_size or specify input_size explicitly."
     )
 
+def registry_lookup(obj_key: AbstractType | str, registry: dict, config_field: str) -> type:
+    """
+        Look a class up in a registry. An unknown key raises a configuration error that names the
+        accepted values instead of a bare KeyError, because a registry key is a value the user typed
+        into a config field.
+    """
+    if obj_key not in registry:
+        raise ValueError(
+            f"Unknown {config_field}: '{obj_key}'. "
+            f"Valid {config_field} values: {sorted(str(key) for key in registry)}."
+        )
+    return registry[obj_key]
+
 def get_model_from_config(config: AbstractSpec, train_loader: DataLoader) -> nn.Module:
+    # Only when model is not provided in deeplearning platform
     if config is None:
         raise ValueError("model and config.network cannot both be None!")
+    model_class = registry_lookup(config.model_type, MODEL_REGISTRY, f"{type(config).__name__}.model_type")
     if config.model_config is not None:
         model_kwargs = config_to_kwargs(config.model_config)
     else:
         model_kwargs = dict()
     if 'input_size' not in model_kwargs or model_kwargs['input_size'] is None:
+        import warnings
         model_kwargs['input_size'] = infer_input_size(train_loader)
-    return MODEL_REGISTRY[config.model_type](**model_kwargs)
+        warnings.warn(
+            f"The input_size was not found from the model config, it has been inferred as {model_kwargs['input_size']}",
+            UserWarning,
+            stacklevel=2
+        )
+    return model_class(**model_kwargs)
 
 def get_optimiser_from_config(model: nn.Module, feature_extractor: nn.Module, config: AbstractSpec) -> Optimizer:
     if config is not None and config.optimiser_type is not None:
@@ -103,21 +130,22 @@ def get_optimiser_from_config(model: nn.Module, feature_extractor: nn.Module, co
             p for p in feature_extractor.parameters()
             if p.requires_grad and id(p) not in model_param_ids
         ]
-        optimiser = OPTIMISER_REGISTRY[config.optimiser_type](
+        optimiser = registry_lookup(config.optimiser_type, OPTIMISER_REGISTRY, f"{type(config).__name__}.optimiser_type")(
             model_params, **optimiser_kwargs
         )
         if feature_extractor_params:
             optimiser.add_param_group({
                 "params": feature_extractor_params,
-                "lr": feature_extractor.lr if feature_extractor.lr is not None else optimiser.param_groups[0]["lr"]
+                "lr": feature_extractor.lr if getattr(feature_extractor, "lr", None) is not None else optimiser.param_groups[0]["lr"]
             })
         return optimiser
     else:
         raise TypeError(f"Cannot create an optimiser from config: {config}")
 
 
-def get_obj_from_registry(obj_key: AbstractType, kwargs: dict | AbstractConfig | None, registry: dict) -> nn.Module:
-    return registry[obj_key](**config_to_kwargs(kwargs))
+def get_obj_from_registry(obj_key: AbstractType, kwargs: dict | AbstractConfig | None, registry: dict, config_field: str = "registry") -> nn.Module:
+    return registry_lookup(obj_key, registry, config_field)(**config_to_kwargs(kwargs))
+
 
 
 def get_obj_from_config(config: AbstractSpec, type_name: str, config_name: str, enum_type: type[AbstractType], registry: dict) ->nn.Module | FunctionAndPartial:
@@ -128,7 +156,7 @@ def get_obj_from_config(config: AbstractSpec, type_name: str, config_name: str, 
         else:
             obj = resolve_runtime_object(getattr(config, type_name), enum_type, None, inner_kwargs=inner_kwargs)
         if isinstance(obj, enum_type):
-            return get_obj_from_registry(obj, kwargs=inner_kwargs, registry=registry)
+            return get_obj_from_registry(obj, kwargs=inner_kwargs, registry=registry, config_field=f"{type(config).__name__}.{type_name}")
         elif isinstance(obj, CallableTypes):
             return obj
         else:
@@ -152,21 +180,22 @@ def config_to_kwargs(config: dict | AbstractConfig | None) -> dict:
         return dict(config)
     raise TypeError(f"Unsupported configuration type: {type(config)}")
 
-def validate_device_setting(model, optimiser, device):
-    model_params = list(model.parameters())
+def validate_device_setting(model_params, feature_extractor_params, optimiser, device):
     optimiser_params = [
         p for group in optimiser.param_groups for p in group["params"]
     ]
     model_ids = {id(p) for p in model_params}
+    feature_extractor_ids = {id(p) for p in feature_extractor_params}
     same_device = (
             all(p.device == device for p in model_params)
             and all(p.device == device for p in optimiser_params)
+            and all(p.device == device for p in feature_extractor_params)
     )
-    same_parameters = all(id(p) in model_ids for p in optimiser_params)
+    same_parameters = all(id(p) in model_ids or id(p) in feature_extractor_ids for p in optimiser_params)
     if not same_device:
-        raise ValueError(f"Model and optimisers parameters must be on {device}.")
+        raise ValueError(f"Model, feature extractor and optimisers parameters must be on {device}.")
     if not same_parameters:
-        raise ValueError("Optimiser contains parameters not belonging to the model.")
+        raise ValueError("Optimiser contains parameters not belonging to the model nor the feature extractor.")
 
 def handle_device(device: str | torch.device) -> torch.device:
     device_str = str(device)

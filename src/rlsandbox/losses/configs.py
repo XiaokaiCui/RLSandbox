@@ -3,7 +3,7 @@ from ..utils.abstract import AbstractConfig
 
 @dataclass(frozen=True)
 class BaseLossConfig(AbstractConfig):
-    reduction: str = "mean"
+    pass
 
 @dataclass(frozen=True)
 class MSEConfig(BaseLossConfig):

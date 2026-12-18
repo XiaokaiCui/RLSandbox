@@ -1,14 +1,13 @@
 from pathlib import Path
 import torch
 import shlex
-from typing import Any
-from collections.abc import Callable
+import shutil
 from torch import Tensor, nn
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 from .logger import Logger
-from types import FunctionType
-from .configs import PlatformConfig
+import os
+from .configs import PlatformConfig, adopt_platform_directory
 from ..feature_extractors.feature_stacker import FeatureExtractorStack, get_feature_extractor_from_config
 from .monitor import TrainingMonitor
 from .constants import PlotTypes, RUNNING_STAT_LAYERS, LossReductionTypes, LossWeightTypes
@@ -31,9 +30,15 @@ class DeepLearningPlatform:
     ):
         self.train_loader, self.eval_loader, self.clip_norm = train_loader, eval_loader, config.clip_norm
         self.print_freq, self.global_step = config.batch_print_freq, 0
+        self.best_epoch, self.current_epoch, self.best_loss = None, 0, None # set before load() so a resume can overwrite them
         self.logger = Logger()
         self.logger.reset_logger()
+        self.best_model_path = config.best_model_path
+        if self.best_model_path is not None:
+            self.logger.info(f"The best model path: {self.best_model_path}")
         self.device = handle_device(config.device)
+        self.platform_directory = config.platform_directory
+        self._owns_platform_directory = adopt_platform_directory(self.platform_directory)
         if model is None and optimiser is not None:
             raise ValueError("Cannot supply an optimiser without its corresponding model.")
         if config.loss is None:
@@ -43,6 +48,7 @@ class DeepLearningPlatform:
                 raise ValueError("config.network should not be None when not providing a model!")
             model = get_model_from_config(config.network, self.train_loader)
         model = model.to(self.device) # ensure the model is on the correct device
+        self.model = model
         self.model_input_unpack = config.network.input_unpack if config.network is not None else False
         if feature_extractor is None:
             self.feature_extractor = get_feature_extractor_from_config(
@@ -51,6 +57,15 @@ class DeepLearningPlatform:
         else:
             self.feature_extractor = feature_extractor
         self.feature_extractor.to(self.device)
+        if self._owns_platform_directory:
+            self.logger.info(
+                f"The platform directory {self.platform_directory} was created by RLSandbox and is "
+                "removed by close() (load/copy your files before closing)."
+            )
+        elif config.reuse_directory and self.best_model_path is not None and self.best_model_path.is_file():
+            self.logger.info(f"Resuming from previous checkpoint as your set: reuse_directory as True, In {self.best_model_path}, the model, feature extractor must match the ones you passed into the platform, the optimiser will be later initiated by your setting rather than load from the checkpoint. Call the load function again if you want to reuse the optimiser from the checkpoint.")
+            self.optimiser = None
+            self.load(self.best_model_path)
         if optimiser is None:
             if config.optimiser is None:
                 raise ValueError("optimiser and config.optimiser cannot both be None!")
@@ -61,10 +76,11 @@ class DeepLearningPlatform:
             if feature_extractor_params:
                 optimiser.add_param_group({
                     "params": feature_extractor_params,
-                    "lr": self.feature_extractor.lr if self.feature_extractor.lr is not None else optimiser.param_groups[0]["lr"]}
+                    "lr": self.feature_extractor.lr if getattr(self.feature_extractor, "lr", None) is not None else optimiser.param_groups[0]["lr"]}
                 )
-        validate_device_setting(model, optimiser, self.device) # ensure the model and the optimiser is paired
-        self.model = model
+        validate_device_setting(
+            model_params=list(model.parameters()), feature_extractor_params=list(self.feature_extractor.parameters()),
+            optimiser=optimiser, device=self.device) # ensure the model and the optimiser is paired
         self._skip_may_update_running_stats = any(
             isinstance(module, RUNNING_STAT_LAYERS)
             and module.track_running_stats
@@ -90,7 +106,7 @@ class DeepLearningPlatform:
                 raise TypeError(f'Invalid weight_func type: {type(weight_func)}')
         self.wrapped_loss = LossWrapper(
             loss_fn, loss_config=config.loss.loss_config, reduction_func=reduction_func, weight_func=weight_func,
-            batch_checks=config.batch_checks, device=self.device
+            batch_checks=config.batch_checks, device=self.device, **config.loss.wrapper_kwargs
         )
         self.monitor = (
             TrainingMonitor(self.model, self.optimiser, str(self.device), config.monitor_config, feature_extractor=self.feature_extractor)
@@ -105,14 +121,8 @@ class DeepLearningPlatform:
         self.eval_per_epoch = config.eval_per_epoch if self.eval_loader is not None else None
         if self.eval_per_epoch is not None and self.eval_per_epoch <= 0:
             raise ValueError("eval_per_epoch must be positive or None.")
-        self.best_model_path = config.best_model_path
-        self.best_epoch = None
-        self.current_epoch = 0
-        self.best_loss = None
         if any(p.device != self.device for p in self.model.parameters()):
             raise ValueError(f"Move the model to {config.device} before creating the optimizer.")
-        if self.best_model_path is not None:
-            self.logger.info(f"The best model path: {self.best_model_path}")
         if self.monitor is not None:
             self.logger.info(f"The monitor path: {config.monitor_config.monitor_directory}")
 
@@ -139,6 +149,9 @@ class DeepLearningPlatform:
                     (p for group in self.optimiser.param_groups for p in group["params"]),
                     self.clip_norm
                 )
+                if self.monitor is not None:
+                    self.monitor.log_gradient_norm(step_before, non_clip_g_norm)
+
             before = self.monitor.snapshot(step_before) if self.monitor is not None else None
             self.optimiser.step()
             self.global_step += 1
@@ -192,7 +205,9 @@ class DeepLearningPlatform:
             self.monitor.reset_batch_data()
         self.wrapped_loss.reset_indicators()
         for x_batch, y_batch in self.eval_loader:
-            output, loss_kwargs = self.feature_extractor(x_batch=x_batch, y_batch=y_batch, monitor_step=None, **(feature_kwargs or {}))
+            # Make eval_step for now to disable the evaluation feature extractor monitoring
+            eval_step = None
+            output, loss_kwargs = self.feature_extractor(x_batch=x_batch, y_batch=y_batch, monitor_step=eval_step, **(feature_kwargs or {}))
             predictions = (
                 self.model(**output['x_batch'])
                 if self.model_input_unpack and isinstance(output['x_batch'], dict)
@@ -220,7 +235,7 @@ class DeepLearningPlatform:
                 all_predictions, all_targets = self.monitor.get_batch_data()
                 if all_predictions is not None and all_targets is not None:
                     eval_metrics = self.monitor.get_metrics(
-                        self.monitor.get_metrics_callbacks(is_training=False, step=0),
+                        self.monitor.get_metrics_callbacks(is_training=False, step=0), # use step = 0 to record every evaluation
                         all_targets, all_predictions, **(monitor_kwargs or {})
                     )
             self.monitor.log_evaluation(self.global_step, avg_loss, eval_metrics)
@@ -284,6 +299,7 @@ class DeepLearningPlatform:
                 "model": self.model.state_dict(),
                 "feature_extractor": self.feature_extractor.state_dict(),
                 "optimiser": self.optimiser.state_dict(),
+                "optimiser_class": type(self.optimiser).__name__,
                 "global_step": self.global_step,
                 "best_epoch": self.best_epoch,
                 "best_loss": self.best_loss,
@@ -292,16 +308,36 @@ class DeepLearningPlatform:
             if self.monitor is not None:
                 self.monitor.writer.flush()
 
-    def load(self, path: str):
+    def load(self, path: os.PathLike[str] | str | None = None):
+        if path is None:
+            if self.best_model_path is not None:
+                path = self.best_model_path
+            else:
+                raise ValueError('self.best_model_path and path cannot both be None!')
         state = torch.load(path, weights_only=True, map_location="cpu")
         self.model.load_state_dict(state["model"])
         self.feature_extractor.load_state_dict(state["feature_extractor"])
-        self.optimiser.load_state_dict(state["optimiser"])
+        if self.optimiser is not None:
+            saved_class = state.get("optimiser_class")
+            live_class = type(self.optimiser).__name__
+            if saved_class is not None and saved_class != live_class:
+                raise ValueError(f"The checkpoint optimiser is {saved_class}, but this platform uses {live_class}. Re-run with {saved_class} to reuse its optimiser state, or skip load() to start the optimiser fresh.")
+            self.optimiser.load_state_dict(state["optimiser"])
         self.global_step = int(state["global_step"])
         self.best_loss = float(state["best_loss"])
         self.best_epoch = int(state["best_epoch"])
-        self.current_epoch = self.best_epoch + 1 if self.best_epoch is not None else self.current_epoch
+        self.current_epoch = self.best_epoch + 1 # simply resume a best state without anything changed may cause unnecessary rerun from the best epoch to the latest epoch before early stop
 
     def close(self):
         if self.monitor is not None:
             self.monitor.writer.close()
+        if self._owns_platform_directory:
+            self._owns_platform_directory = False # close() is idempotent and a shared config stays safe
+            shutil.rmtree(self.platform_directory, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False

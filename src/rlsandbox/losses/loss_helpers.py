@@ -11,7 +11,13 @@ def sum_reduction(raw: Tensor, targets: Tensor, **kwargs) -> tuple[Tensor, Tenso
     return loss, unit_loss, batch_weight, torch.zeros((), dtype=torch.bool, device=raw.device)
 
 def batchmean_reduction(raw: Tensor, targets: Tensor, **kwargs) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    # Assuming shape [B, F], B is batch size, F is the prediction size per sample.
+    """
+    Divide the sum of all unreduced losses by batch size. Useful for KL divergence and custom losses requiring sum/B.
+    raw must have a leading batch dimension [B, ...].
+    Assuming shape [B, F], B is batch size, F is the prediction size per sample.
+    """
+    if raw.ndim == 0:
+        raise ValueError("batchmean requires an unreduced loss with a batch dimension.")
     batch_weight = raw.new_tensor(raw.shape[0], dtype=torch.long)
     loss = raw.sum() / batch_weight.clamp_min(1)
     unit_loss = loss.detach()
@@ -74,20 +80,42 @@ class BaseReduction(NoParameterModule):
 class BasicMeanWeight(BaseWeight):
     def calculate(self, loss: Tensor, predictions: Tensor, targets: Tensor, **kwargs) -> tuple[Tensor, Tensor, Tensor]:
         if predictions.shape != targets.shape:
-            raise ValueError("Predictions and targets must have matching shapes.")
+            raise ValueError("Predictions and targets must have matching shapes when using BasicMeanWeight.")
         unit_loss = loss.detach()
         batch_weight = predictions.new_tensor(targets.numel(), dtype=torch.long)
         bad_divisor = torch.zeros((), dtype=torch.bool, device=predictions.device)
         return unit_loss, batch_weight, bad_divisor
 
+
 class WeightedMeanReduction(BaseReduction):
+    """
+    Weighted mean of unreduced losses.
+    Weights can be supplied through sample_weights, or extracted
+    from targets[..., weights_idx] for backward compatibility.
+    Weight dimensions must match the leading dimensions of raw.
+    Any remaining dimensions of raw are averaged before weighting.
+    For example:
+        raw [B]       + weights [B]    -> weighted mean
+        raw [B, F]    + weights [B]    -> mean over F, then weighted mean
+        raw [B, T, F] + weights [B, T] -> mean over F, then weighted mean
+        raw [B, T]    + weights [B, T] -> elementwise weighted mean
+    """
     def calculate(self, raw: Tensor, targets: Tensor, **kwargs) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        weights = targets[..., kwargs["weights_idx"]]
-        if weights.shape != raw.shape:
-            raise ValueError("Weights and raw losses must have matching shapes.")
-        if weights.dtype in (torch.float16, torch.bfloat16):
-            weights = weights.float() # use float32 at least to accept a small value of 1e-12
-            raw = raw.float() # use float32 at least to accept a small value of 1e-12
+        if "sample_weights" in kwargs:
+            weights = kwargs["sample_weights"]
+        elif "weights_idx" in kwargs:
+            weights = targets[..., kwargs["weights_idx"]]
+        else:
+            raise ValueError("Provide sample_weights or weights_idx.")
+        if not isinstance(weights, Tensor) or raw.ndim == 0 or weights.ndim == 0:
+            raise ValueError("Weights and raw losses must have batch dimensions.")
+        if raw.shape[:weights.ndim] != weights.shape:
+            raise ValueError(f"Weights {weights.shape} must match the leading dimensions of raw losses {raw.shape}.")
+        if raw.dtype in (torch.float16, torch.bfloat16):
+            raw = raw.float()
+        weights = weights.to(device=raw.device, dtype=raw.dtype)
+        if weights.ndim < raw.ndim:
+            raw = raw.mean(dim=tuple(range(weights.ndim, raw.ndim)))
         batch_weight = weights.sum()
         loss = (raw * weights).sum() / batch_weight.clamp_min(1e-12)
         bad_divisor = (~torch.isfinite(weights) | (weights < 0)).any() | ~torch.isfinite(batch_weight)

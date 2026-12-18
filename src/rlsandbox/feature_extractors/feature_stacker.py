@@ -68,7 +68,7 @@ class FeatureExtractorStack(nn.Module):
             :return: Hook function return nothing here, because it is only for monitoring metrics.
             """
             if self.monitor is not None and self._monitor_step is not None:
-                mode = "train" if self.training else "eval"
+                mode = "train" if self.training else "eval" # eval is not in use for now due to monitor_step=None set in eval
                 layer_name = f"{mode}/{idx}_{type(module).__name__}"
                 self.monitor.log_features(output, layer_name, self._monitor_step)
         return hook
@@ -124,7 +124,7 @@ def get_feature_extractor_from_config(spec: FeatureExtractorSpecs | None, device
                 extractor_type, FeatureExtractorTypes, inner_kwargs=inner_kwargs
             )
         if isinstance(extractor, FeatureExtractorTypes):
-            extractor = get_obj_from_registry(extractor, inner_kwargs, FEATURE_EXTRACTOR_REGISTRY)
+            extractor = get_obj_from_registry(extractor, inner_kwargs, FEATURE_EXTRACTOR_REGISTRY, f"{type(spec).__name__}.feature_extractor_type")
         if not isinstance(extractor, CallableTypes):
             raise TypeError(f"Invalid feature extractor type: {type(extractor)}")
         extractors.append(extractor)

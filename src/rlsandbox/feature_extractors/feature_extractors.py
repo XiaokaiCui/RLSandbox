@@ -16,6 +16,10 @@ class DeviceTransFE(nn.Module):
     def recursive_transfer(self, data: Any) -> Any:
         if isinstance(data, Tensor):
             return data.to(self.device, non_blocking=True)
+        if isinstance(data, list):
+            return [self.recursive_transfer(v) for v in data]
+        if isinstance(data, tuple):
+            return tuple(self.recursive_transfer(v) for v in data)
         if isinstance(data, dict):
             return {k: self.recursive_transfer(v) for k, v in data.items()}
         return data

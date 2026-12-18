@@ -9,6 +9,7 @@ from ..core.constants import LossWeightTypes, LossReductionTypes
 import torch.nn.functional as F
 from ..utils.utils import config_to_kwargs
 from ..utils.annotations import CallableTypes, FunctionAndPartial
+from functools import partial
 
 class LossWrapper(nn.Module):
 
@@ -64,12 +65,15 @@ class LossWrapper(nn.Module):
         self.batch_checks = batch_checks
         self.loss_func = loss_func
         self.kwargs = kwargs
-        if self.reduction_func is not None and isinstance(loss_func, nn.Module):
-            self.loss_func.reduction = "none" # Make sure the default reduction function won't apply as we want to use custom reduction function.
+        if self.reduction_func is not None:
+            self.loss_kwargs.pop("reduction", None)
+            if isinstance(loss_func, nn.Module): # it must have reduction attribute after validate_inputs
+                self.loss_func.reduction = "none" # Make sure the default reduction function won't apply as we want to use custom reduction function.
         self.register_buffer("invalid_batch_seen", torch.tensor(False), persistent=False)
         self.register_buffer("unscored_batch_seen", torch.tensor(False), persistent=False)
         self.register_buffer("total_weighted_loss", torch.tensor(0.0), persistent=False)
         self.register_buffer("total_batch_weights", torch.tensor(0.0), persistent=False)
+        self.accepted_loss_kwargs = self.get_accepted_kwargs(loss_func)
 
         if device is not None:
             self.to(device) # move loss_func(if is nn.Module), invalid_batch_seen and unscored_batch_seen to the device
@@ -77,11 +81,38 @@ class LossWrapper(nn.Module):
             assert callable(self.weight_func), 'self.weight_func should be callable after initialisation'
 
     @staticmethod
+    def get_accepted_kwargs(loss_func: CallableTypes) -> set[str] | None:
+        """
+          The keyword names loss_func accepts, or None when it takes **kwargs (accept everything).
+          nn.Module instances are inspected through forward() because __call__ is wrapped as (*args, **kwargs).
+          The names already consumed by the positional predictions/targets are excluded.
+          """
+        target = loss_func.forward if isinstance(loss_func, nn.Module) else loss_func
+        try:
+            parameters = inspect.signature(target).parameters.values()
+        except (TypeError, ValueError): # e.g. partial(torch.mul): a builtin with no signature, so pass everything
+            return None
+        accepted = set()
+        positional = []
+        for param in parameters:
+            if param.kind is inspect.Parameter.VAR_KEYWORD:
+                return None
+            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                accepted.add(param.name)
+            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                positional.append(param.name)
+        for name in positional[:2]: # already consumed by the positional predictions/targets
+            accepted.discard(name)
+        return accepted
+
+    @staticmethod
     def validate_inputs(loss_func, reduction_func, weight_func):
         if not isinstance(loss_func, CallableTypes):
             raise TypeError("loss_func must be an nn.Module instance or Python function.")
         if reduction_func is not None:
-            if isinstance(loss_func, FunctionAndPartial) and loss_func.__module__ == F.__name__:
+            # functools.partial reports __module__ 'functools', so unwrapping is needed before the module check.
+            origin_func = loss_func.func if isinstance(loss_func, partial) else loss_func
+            if isinstance(loss_func, FunctionAndPartial) and getattr(origin_func, "__module__", None) == F.__name__:
                 reduction = inspect.signature(loss_func).parameters.get("reduction")
                 if reduction is not None and reduction.default != "none":
                     raise ValueError(
@@ -90,8 +121,6 @@ class LossWrapper(nn.Module):
             if type(reduction_func) is LossReductionTypes:
                 if reduction_func not in REDUCTION_DEFAULT_METHOD.keys():
                     raise ValueError(f"Unsupported training reduction: {reduction_func}")
-                if reduction_func == LossReductionTypes.BATCH_MEAN and not isinstance(loss_func, nn.KLDivLoss):
-                    raise ValueError("'batch_mean' is supported only for KLDivLoss.")
             else:
                 if not isinstance(reduction_func, CallableTypes):
                     raise TypeError("reduction_func must be an nn.Module instance or a Python function.")
@@ -101,8 +130,8 @@ class LossWrapper(nn.Module):
             if isinstance(weight_func, LossWeightTypes):
                 if weight_func not in WEIGHT_DEFAULT_METHOD.keys():
                     raise ValueError(f"Unsupported weight function: {weight_func}")
-                if weight_func == LossWeightTypes.BASIC_MEAN and isinstance(loss_func, nn.Module) and getattr(loss_func, "reduction", None) != "mean":
-                    raise ValueError("'basic_mean' requires reduction='mean'.")
+                if (weight_func == LossWeightTypes.BASIC_MEAN and isinstance(loss_func, nn.Module) and hasattr(loss_func, "reduction") and loss_func.reduction != "mean"):
+                    raise ValueError("'basic_mean' requires a loss whose reduction is 'mean'.")
             else:
                 if not isinstance(weight_func, CallableTypes):
                     raise TypeError("weight_func must be an nn.Module instance or a Python function.")
@@ -121,13 +150,25 @@ class LossWrapper(nn.Module):
             training: bool, batch_idx: int, **common_kwargs
     ) -> tuple[Tensor, Tensor, Tensor]:
         loss_kwargs = {**self.loss_kwargs, **(common_kwargs or {})}
+        if self.accepted_loss_kwargs is not None:
+            loss_kwargs = {k: v for k, v in loss_kwargs.items() if k in self.accepted_loss_kwargs}
         helper_kwargs = {**self.kwargs, **(common_kwargs or {})}
         if self.reduction_func is not None:
-            loss, unit_loss, denominator, bad_divisor = self.reduction_func(
-                self.loss_func(predictions, targets, **loss_kwargs), targets, predictions=predictions, **helper_kwargs
-            ) # run without reduction as self.loss_func.reduction = "none"
+            raw_loss = self.loss_func(predictions, targets, **loss_kwargs) # run without reduction as self.loss_func.reduction = "none"
+            if isinstance(predictions, Tensor) and isinstance(targets, Tensor) and isinstance(raw_loss, Tensor) and raw_loss.numel() > max(predictions.numel(), targets.numel()):
+                raise ValueError(
+                    f"Element-wise loss has {raw_loss.numel()} values for predictions {tuple(predictions.shape)} and "
+                    f"targets {tuple(targets.shape)}: torch broadcast them instead of pairing samples. "
+                    "Reshape the targets (targets.reshape(predictions.shape)) or drop the trailing prediction axis."
+                )
+            loss, unit_loss, denominator, bad_divisor = self.reduction_func(raw_loss, targets, predictions=predictions, **helper_kwargs)
         else:
             loss = self.loss_func(predictions, targets, **loss_kwargs) # run with reduction
+            if isinstance(loss, Tensor) and loss.numel() != 1:
+                raise ValueError(
+                    f"weight_func path expects a reduced (scalar) loss, but {type(self.loss_func).__name__} returned "
+                    f"{tuple(loss.shape)}. Provide reduction='mean' to the loss, or use reduction_func instead."
+                )
             unit_loss, denominator, bad_divisor = self.weight_func(loss, predictions, targets, **helper_kwargs)
         if training:
             self.unscored_batch_seen.logical_or_(denominator == 0)

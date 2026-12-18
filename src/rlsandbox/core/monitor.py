@@ -18,8 +18,8 @@ class TrainingMonitor:
         self.device = torch.device(device)
         self.window_loss = torch.zeros((), device=self.device)
         self.window_count = 0
-        self.training_callbacks = {(cb[0], cb[1]): resolve_runtime_object(name=cb[2]) for cb in config.training_callbacks} if config.training_callbacks else dict()
-        self.eval_callbacks = {(cb[0], cb[1]): resolve_runtime_object(name=cb[2]) for cb in config.eval_callbacks} if config.eval_callbacks else dict()
+        self.training_callbacks = {(cb[0], PlotTypes(cb[1])): resolve_runtime_object(name=cb[2]) for cb in config.training_callbacks} if config.training_callbacks else dict()
+        self.eval_callbacks = {(cb[0], PlotTypes(cb[1])): resolve_runtime_object(name=cb[2]) for cb in config.eval_callbacks} if config.eval_callbacks else dict()
         self.scalar_frequency = config.scalar_frequency
         self.histogram_frequency = config.histogram_frequency
         self.snapshot_frequency = config.histogram_frequency
@@ -59,7 +59,7 @@ class TrainingMonitor:
     @torch.no_grad()
     def log_evaluation(self, step: int, loss: float, metrics: dict[tuple[str, PlotTypes], float | int | Tensor] | None = None):
         self._log_evaluation_loss(loss, step)
-        self._log_metrics(step, metrics)
+        self._log_metrics(step, metrics, tag_suffix="/eval")
 
     @torch.no_grad()
     def log_training(self, step: int, batch_numerator: int | float, batch_denominator: int | float, snapshot: dict[str, Tensor] | None, metrics: dict[tuple[str, PlotTypes], float | int | Tensor] | None = None):
@@ -107,15 +107,15 @@ class TrainingMonitor:
         if TrainingPlot.TRAINING_LOSS in self.plots:
             self.writer.add_scalar(TrainingPlot.TRAINING_LOSS.value, loss, step)
 
-    def _log_metrics(self, step: int, metrics: dict[tuple[str, PlotTypes], float | int | Tensor] | None = None):
+    def _log_metrics(self, step: int, metrics: dict[tuple[str, PlotTypes], float | int | Tensor] | None = None, tag_suffix: str = ""):
         if metrics is not None:
             for k, v in metrics.items():
                 if k[1] == PlotTypes.ADD_SCALAR:
-                    self.writer.add_scalar(k[0], v, step)
+                    self.writer.add_scalar(k[0] + tag_suffix, v, step)
                 if k[1] == PlotTypes.ADD_HISTOGRAM:
                     if not isinstance(v, Tensor):
                         raise TypeError(f"Histogram metric requires a Tensor, but got {type(v)}")
-                    self.writer.add_histogram(k[0], v, step)
+                    self.writer.add_histogram(k[0] + tag_suffix, v, step)
 
     def _log_learning_rate(self, step: int):
         if TrainingPlot.LEARNING_RATE in self.plots:
@@ -141,6 +141,12 @@ class TrainingMonitor:
             self.writer.add_histogram(
                 f"{TrainingPlot.GRADIENT_HISTOGRAM.value}/{name}", p.grad.detach(), step
             )
+    @torch.no_grad()
+    def log_gradient_norm(self, step: int, total_norm: Tensor):
+        # clip_grad_norm_ returns the total norm BEFORE clipping; the per-parameter
+        # Gradients/norm/* tags are written after clipping, so this keeps the true magnitude visible.
+        if TrainingPlot.GRADIENT_NORM in self.plots and self._record_scalar(step):
+            self.writer.add_scalar(f"{TrainingPlot.GRADIENT_NORM.value}/total_pre_clip", total_norm, step + 1)
 
     def _log_updates(self, snapshot: dict[str, torch.Tensor], name: str, p: torch.Tensor, step: int):
         old = snapshot[name]
@@ -231,10 +237,10 @@ class TrainingMonitor:
         return eval_metrics
 
     def register_training_metrics_functions(self, key: tuple[str, PlotTypes], func: CallableTypes):
-        self.training_callbacks[key] = func
+        self.training_callbacks[(key[0], PlotTypes(key[1]))] = func
 
     def register_eval_metrics_functions(self, key: tuple[str, PlotTypes], func: CallableTypes):
-        self.eval_callbacks[key] = func
+        self.eval_callbacks[(key[0], PlotTypes(key[1]))] = func
 
     @staticmethod
     def detach_data(data: Any, eval_batch_to_cpu: bool = False) -> Any:
