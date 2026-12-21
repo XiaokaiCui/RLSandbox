@@ -1,15 +1,20 @@
-[tool.poetry]
+[project]
 name = "rlsandbox"
-version = "0.1.0"
+version = "0.1.1"
 description = "RLSandbox"
-authors = ["Xiaokai Cui <cxkai2001@outlook.com>"]
+authors = [{ name = "Xiaokai Cui", email = "cxkai2001@outlook.com" }]
 license = "Apache-2.0"
 readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.2,<3.0",
+    "tensorboard>=2.14,<3.0",
+    "pydantic>=2.6,<3.0",
+]
+
+[tool.poetry]
 packages = [{ include = "rlsandbox", from = "src" }]
 
-[tool.poetry.dependencies]
-python = "^3.10"
-
 [build-system]
-requires = ["poetry-core>=1.0.0"]
+requires = ["poetry-core>=2.0.0"]
 build-backend = "poetry.core.masonry.api"
