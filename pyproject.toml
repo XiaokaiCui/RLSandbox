@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "rlsandbox"
-version = "0.1.0"
+version = "0.1.1"
 description = "RLSandbox"
 authors = ["Xiaokai Cui <cxkai2001@outlook.com>"]
 license = "Apache-2.0"
@@ -8,7 +8,7 @@ readme = "README.md"
 packages = [{ include = "rlsandbox", from = "src" }]
 
 [tool.poetry.dependencies]
-python = "^3.11"
+python = ">=3.11"
 torch = ">=2.2,<3.0"
 tensorboard = ">=2.14,<3.0"
 pydantic = ">=2.6,<3.0"
